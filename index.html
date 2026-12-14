@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<title>PICH PRO · Editor de afinación</title>
+<meta name="description" content="Editor de afinación de voz: detecta las notas, afínalas arrastrando y exporta WAV o MIDI.">
+<meta name="theme-color" content="#0d1117">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="PICH PRO">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<link rel="stylesheet" href="css/app.css?v=1">
+</head>
+<body>
+<header class="bar" id="bar">
+  <div class="brand"><img src="icons/icon.svg" alt="" width="28" height="28"><span>PICH<b>PRO</b></span></div>
+
+  <div class="grp">
+    <button class="btn" id="bOpen" title="Abrir audio (O)"><svg viewBox="0 0 24 24"><path d="M4 6a2 2 0 0 1 2-2h4l2 2h6a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z"/></svg><span>Abrir</span></button>
+    <button class="btn" id="bRec" title="Grabar con el micrófono"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="6" class="fill"/></svg><span>Grabar</span></button>
+    <input type="file" id="file" accept="audio/*,.wav,.mp3,.m4a,.aac,.flac,.ogg,.caf,.aif,.aiff" hidden>
+  </div>
+
+  <div class="grp transport">
+    <button class="btn icon" id="bHome" title="Al inicio"><svg viewBox="0 0 24 24"><path d="M6 5v14M19 5 9 12l10 7z" class="fill"/></svg></button>
+    <button class="btn icon play" id="bPlay" title="Reproducir (espacio)"><svg viewBox="0 0 24 24" id="playIco"><path d="M7 5v14l12-7z" class="fill"/></svg></button>
+    <button class="btn icon" id="bLoop" title="Repetir la selección"><svg viewBox="0 0 24 24"><path d="M4 12a6 6 0 0 1 6-6h8m-3-3 3 3-3 3M20 12a6 6 0 0 1-6 6H6m3 3-3-3 3-3"/></svg></button>
+    <div class="lcd"><span id="tNow">0:00.0</span><small id="tDur">/ 0:00</small></div>
+  </div>
+
+  <div class="grp seg" role="group" aria-label="Herramienta">
+    <button class="btn on" data-tool="pitch" title="Tono: arrastra las notas (1)"><svg viewBox="0 0 24 24"><path d="M12 3v18M7 8l5-5 5 5M7 16l5 5 5-5"/></svg><span>Tono</span></button>
+    <button class="btn" data-tool="split" title="Cortar notas (2)"><svg viewBox="0 0 24 24"><circle cx="6" cy="7" r="3"/><circle cx="6" cy="17" r="3"/><path d="m8.5 8.5 11 9M8.5 15.5l11-9"/></svg><span>Cortar</span></button>
+    <button class="btn" data-tool="select" title="Seleccionar con recuadro (3)"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2" stroke-dasharray="3 3"/></svg><span>Elegir</span></button>
+  </div>
+
+  <div class="grp">
+    <button class="btn on" id="bSnap" title="Imán: ajusta a semitonos al soltar"><svg viewBox="0 0 24 24"><path d="M6 4v8a6 6 0 0 0 12 0V4h-4v8a2 2 0 0 1-4 0V4z"/></svg><span>Imán</span></button>
+    <label class="sel" title="Escala">
+      <select id="sRoot"></select>
+      <select id="sMode">
+        <option value="major">Mayor</option>
+        <option value="minor">Menor</option>
+        <option value="chromatic">Cromática</option>
+      </select>
+    </label>
+    <button class="btn accent" id="bAuto" title="Autoafinar"><svg viewBox="0 0 24 24"><path d="M5 19 19 5M14 5h5v5M5 5l3 3M16 16l3 3M9 3v3M3 9h3"/></svg><span>Autoafinar</span></button>
+  </div>
+
+  <div class="grp">
+    <button class="btn" id="bAB" title="Escuchar el original (A/B)"><span class="ab">A/B</span></button>
+    <button class="btn icon" id="bUndo" title="Deshacer (Ctrl+Z)"><svg viewBox="0 0 24 24"><path d="M9 14 4 9l5-5M4 9h10a6 6 0 0 1 0 12h-3"/></svg></button>
+    <button class="btn icon" id="bRedo" title="Rehacer (Ctrl+Shift+Z)"><svg viewBox="0 0 24 24"><path d="m15 14 5-5-5-5M20 9H10a6 6 0 0 0 0 12h3"/></svg></button>
+    <button class="btn" id="bExport" title="Exportar"><svg viewBox="0 0 24 24"><path d="M12 3v12M7 10l5 5 5-5M5 21h14"/></svg><span>Exportar</span></button>
+  </div>
+</header>
+
+<main id="main">
+  <canvas id="roll"></canvas>
+  <div class="zoom">
+    <button class="btn icon" id="zIn" title="Acercar">+</button>
+    <button class="btn icon" id="zOut" title="Alejar">−</button>
+    <button class="btn icon" id="zFit" title="Ver todo"><svg viewBox="0 0 24 24"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/></svg></button>
+  </div>
+
+  <section class="empty" id="empty">
+    <div class="card">
+      <img src="icons/icon.svg" alt="" width="72" height="72">
+      <h1>PICH PRO</h1>
+      <p>Abre una voz o un instrumento solista y afina cada nota arrastrándola.</p>
+      <div class="row">
+        <button class="btn big accent" id="eOpen">Abrir audio</button>
+        <button class="btn big" id="eRec">Grabar voz</button>
+        <button class="btn big" id="eDemo">Probar demo</button>
+      </div>
+      <button class="btn big ghost" id="eResume" hidden>Continuar último proyecto</button>
+      <p class="hint">Funciona mejor con una pista de voz sola (sin música). También puedes arrastrar el archivo aquí.</p>
+    </div>
+  </section>
+
+  <div class="busy" id="busy" hidden>
+    <div class="card"><div class="spin"></div><p id="busyTxt">Analizando…</p><div class="prog"><i id="busyBar"></i></div></div>
+  </div>
+</main>
+
+<aside class="insp" id="insp" hidden>
+  <div class="ihead"><b id="iName">—</b><span id="iInfo"></span></div>
+  <div class="irow">
+    <button class="btn" data-step="-1" title="Bajar un semitono">−1</button>
+    <button class="btn" data-step="-0.1" title="Bajar 10 cents">−10¢</button>
+    <button class="btn accent" id="iCenter" title="Lleva el centro de la nota al semitono más cercano (doble toque en la nota)">Centrar</button>
+    <button class="btn" data-step="0.1" title="Subir 10 cents">+10¢</button>
+    <button class="btn" data-step="1" title="Subir un semitono">+1</button>
+  </div>
+  <div class="isl">
+    <label class="sl"><span>Vibrato</span><input type="range" id="iMod" min="0" max="200" step="1"><output id="oMod"></output></label>
+    <label class="sl"><span>Deriva</span><input type="range" id="iDrift" min="0" max="100" step="1"><output id="oDrift"></output></label>
+    <label class="sl"><span>Volumen</span><input type="range" id="iGain" min="-24" max="12" step="0.5"><output id="oGain"></output></label>
+  </div>
+  <div class="irow">
+    <button class="btn" id="iMerge" title="Unir las notas seleccionadas">Unir</button>
+    <button class="btn" id="iReset" title="Quitar los cambios de la selección">Restablecer</button>
+    <button class="btn icon" id="iClose" title="Quitar selección">✕</button>
+  </div>
+</aside>
+
+<canvas id="over" title="Vista general: toca para moverte"></canvas>
+
+
+
+<dialog id="dAuto" class="dlg">
+  <form method="dialog">
+    <h2>Autoafinar</h2>
+    <p class="muted" id="autoScope">Se aplica a todas las notas.</p>
+    <label class="sl"><span>Escala</span><output id="autoScale"></output></label>
+    <label class="sl"><span>Llevar al centro</span><input type="range" id="aPitch" min="0" max="100" value="80"><output id="oaPitch">80%</output></label>
+    <label class="sl"><span>Corregir deriva</span><input type="range" id="aDrift" min="0" max="100" value="40"><output id="oaDrift">40%</output></label>
+    <label class="sl"><span>Vibrato</span><input type="range" id="aMod" min="0" max="150" value="100"><output id="oaMod">100%</output></label>
+    <div class="row end">
+      <button class="btn" value="cancel">Cancelar</button>
+      <button class="btn accent" value="ok" id="aOk">Aplicar</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="dExport" class="dlg">
+  <form method="dialog">
+    <h2>Exportar</h2>
+    <button class="btn big wide" value="wav">Audio afinado (WAV 24-bit)</button>
+    <button class="btn big wide" value="midi">Melodía en MIDI</button>
+    <label class="sl"><span>Tempo del MIDI</span><input type="number" id="xBpm" min="30" max="300" value="120" inputmode="numeric"></label>
+    <div class="row end"><button class="btn" value="cancel">Cerrar</button></div>
+  </form>
+</dialog>
+
+<dialog id="dRec" class="dlg">
+  <form method="dialog">
+    <h2>Grabar</h2>
+    <div class="meter"><i id="recMeter"></i></div>
+    <p class="lcd big" id="recTime">0:00</p>
+    <div class="row end">
+      <button class="btn" value="cancel">Cancelar</button>
+      <button class="btn accent" value="stop" id="recStop">Detener y usar</button>
+    </div>
+  </form>
+</dialog>
+
+<div class="toast" id="toast" hidden></div>
+
+<script type="module" src="js/app.js?v=1"></script>
+</body>
+</html>
