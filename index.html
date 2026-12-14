@@ -13,7 +13,7 @@
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icons/icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
-<link rel="stylesheet" href="css/app.css?v=1">
+<link rel="stylesheet" href="css/app.css?v=2">
 </head>
 <body>
 <header class="bar" id="bar">
@@ -34,11 +34,19 @@
 
   <div class="grp seg" role="group" aria-label="Herramienta">
     <button class="btn on" data-tool="pitch" title="Tono: arrastra las notas (1)"><svg viewBox="0 0 24 24"><path d="M12 3v18M7 8l5-5 5 5M7 16l5 5 5-5"/></svg><span>Tono</span></button>
+    <button class="btn mel" data-tool="mod" title="Vibrato: arrastra arriba/abajo sobre la nota (4)"><svg viewBox="0 0 24 24"><path d="M2 12c2-6 4-6 5 0s3 6 5 0 3-6 5 0 3 6 5 0"/></svg><span>Vibrato</span></button>
+    <button class="btn mel" data-tool="drift" title="Deriva: arrastra para enderezar la nota (5)"><svg viewBox="0 0 24 24"><path d="M3 16c4-1 5-7 9-7s5 5 9 4"/><path d="M3 20h18" stroke-dasharray="2 3"/></svg><span>Deriva</span></button>
+    <button class="btn" data-tool="formant" title="Formante: cambia el timbre sin cambiar la nota (6)"><svg viewBox="0 0 24 24"><path d="M4 18c3-10 5-10 6-4s3 6 4 0 3-8 6 4"/><path d="M12 3v3"/></svg><span>Formante</span></button>
+    <button class="btn" data-tool="gain" title="Volumen por nota (7)"><svg viewBox="0 0 24 24"><path d="M4 9h4l5-4v14l-5-4H4z"/><path d="M17 9a4 4 0 0 1 0 6"/></svg><span>Volumen</span></button>
     <button class="btn" data-tool="split" title="Cortar notas (2)"><svg viewBox="0 0 24 24"><circle cx="6" cy="7" r="3"/><circle cx="6" cy="17" r="3"/><path d="m8.5 8.5 11 9M8.5 15.5l11-9"/></svg><span>Cortar</span></button>
     <button class="btn" data-tool="select" title="Seleccionar con recuadro (3)"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2" stroke-dasharray="3 3"/></svg><span>Elegir</span></button>
   </div>
 
   <div class="grp">
+    <select id="sAlgo" title="Modo de detección">
+      <option value="mel">Melódico</option>
+      <option value="perc">Percusivo</option>
+    </select>
     <button class="btn on" id="bSnap" title="Imán: ajusta a semitonos al soltar"><svg viewBox="0 0 24 24"><path d="M6 4v8a6 6 0 0 0 12 0V4h-4v8a2 2 0 0 1-4 0V4z"/></svg><span>Imán</span></button>
     <label class="sel" title="Escala">
       <select id="sRoot"></select>
@@ -77,6 +85,9 @@
         <button class="btn big" id="eRec">Grabar voz</button>
         <button class="btn big" id="eDemo">Probar demo</button>
       </div>
+      <label class="algo">Modo:
+        <select id="eAlgo"><option value="mel">Melódico · voz o solista</option><option value="perc">Percusivo · batería y golpes</option></select>
+      </label>
       <button class="btn big ghost" id="eResume" hidden>Continuar último proyecto</button>
       <p class="hint">Funciona mejor con una pista de voz sola (sin música). También puedes arrastrar el archivo aquí.</p>
     </div>
@@ -96,11 +107,7 @@
     <button class="btn" data-step="0.1" title="Subir 10 cents">+10¢</button>
     <button class="btn" data-step="1" title="Subir un semitono">+1</button>
   </div>
-  <div class="isl">
-    <label class="sl"><span>Vibrato</span><input type="range" id="iMod" min="0" max="200" step="1"><output id="oMod"></output></label>
-    <label class="sl"><span>Deriva</span><input type="range" id="iDrift" min="0" max="100" step="1"><output id="oDrift"></output></label>
-    <label class="sl"><span>Volumen</span><input type="range" id="iGain" min="-24" max="12" step="0.5"><output id="oGain"></output></label>
-  </div>
+  <div class="isl" id="isl"></div>
   <div class="irow">
     <button class="btn" id="iMerge" title="Unir las notas seleccionadas">Unir</button>
     <button class="btn" id="iReset" title="Quitar los cambios de la selección">Restablecer</button>
@@ -115,10 +122,12 @@
 <dialog id="dAuto" class="dlg">
   <form method="dialog">
     <h2>Autoafinar</h2>
+    <p class="muted">Mueve el centro de cada nota a la escala y deja las transiciones y la entrada de cada nota como las cantaste, para que suene natural.</p>
     <p class="muted" id="autoScope">Se aplica a todas las notas.</p>
     <label class="sl"><span>Escala</span><output id="autoScale"></output></label>
-    <label class="sl"><span>Llevar al centro</span><input type="range" id="aPitch" min="0" max="100" value="80"><output id="oaPitch">80%</output></label>
-    <label class="sl"><span>Corregir deriva</span><input type="range" id="aDrift" min="0" max="100" value="40"><output id="oaDrift">40%</output></label>
+    <label class="sl"><span>Llevar al centro</span><input type="range" id="aPitch" min="0" max="100" value="100"><output id="oaPitch">100%</output></label>
+    <label class="sl"><span>Corregir deriva</span><input type="range" id="aDrift" min="0" max="100" value="30"><output id="oaDrift">30%</output></label>
+    <label class="sl"><span>Transición</span><input type="range" id="aTrans" min="20" max="250" value="80"><output id="oaTrans">80 ms</output></label>
     <label class="sl"><span>Vibrato</span><input type="range" id="aMod" min="0" max="150" value="100"><output id="oaMod">100%</output></label>
     <div class="row end">
       <button class="btn" value="cancel">Cancelar</button>
@@ -151,6 +160,6 @@
 
 <div class="toast" id="toast" hidden></div>
 
-<script type="module" src="js/app.js?v=1"></script>
+<script type="module" src="js/app.js?v=2"></script>
 </body>
 </html>

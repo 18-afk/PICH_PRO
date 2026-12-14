@@ -1,5 +1,5 @@
 /* PICH PRO · editor de afinación (interfaz, edición y reproducción) */
-import { encodeWav, encodeMidi, detectKey, idbPut, idbGet, download } from './io.js?v=1';
+import { encodeWav, encodeMidi, detectKey, idbPut, idbGet, download } from './io.js?v=2';
 
 const NAMES = ['Do', 'Do♯', 'Re', 'Re♯', 'Mi', 'Fa', 'Fa♯', 'Sol', 'Sol♯', 'La', 'La♯', 'Si'];
 const SCALES = { major: [0, 2, 4, 5, 7, 9, 11], minor: [0, 2, 3, 5, 7, 8, 10], chromatic: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] };
@@ -16,7 +16,7 @@ const S = {
   ready: false, name: '', sr: 44100, buf: null, out: null,
   hop: 0, nFrames: 0, f0: null, rms: null, midi: null, amp: null, peakRms: 1,
   notes: [], sel: new Set(), nextId: 1,
-  tool: 'pitch', snap: true, root: 0, mode: 'major',
+  tool: 'pitch', snap: true, root: 0, mode: 'major', algo: 'mel', blob: null,
   view: { t0: 0, pps: 120, top: 80, spp: 20 },
   undo: [], redo: [], bypass: false, loop: false,
   play: { on: false, src: null, g: null, ctxT: 0, pos: 0, lo: 0, hi: 0 },
@@ -64,7 +64,7 @@ function decode(arr) {
 }
 
 // ---------- worker ----------
-const worker = new Worker('js/worker.js?v=1');
+const worker = new Worker('js/worker.js?v=2');
 const pending = new Map();
 let reqId = 0;
 worker.onmessage = (ev) => {
@@ -84,18 +84,19 @@ function call(msg, transfer) {
 }
 
 // ---------- carga y análisis ----------
-async function loadBlob(blob, name, restore) {
+async function loadBlob(blob, name, restore, reanalyze) {
+  if (restore && restore.algo) setAlgo(restore.algo, true);
   stop();
   busy(true, 'Abriendo audio…', 0.02);
   try {
     const arr = await blob.arrayBuffer();
     const buf = await decode(arr);
     if (buf.duration > 12 * 60) throw new Error('El audio dura más de 12 minutos. Recórtalo primero.');
-    S.buf = buf; S.out = null; sentCurves = null; S.name = name.replace(/\.[^.]+$/, '') || 'audio'; S.sr = buf.sampleRate;
-    busy(true, 'Detectando notas…', 0.05);
+    S.buf = buf; S.blob = blob; S.out = null; sentCurves = null; S.name = name.replace(/\.[^.]+$/, '') || 'audio'; S.sr = buf.sampleRate;
+    busy(true, S.algo === 'perc' ? 'Detectando golpes…' : 'Detectando notas…', 0.05);
     const channels = [];
     for (let c = 0; c < Math.min(2, buf.numberOfChannels); c++) channels.push(buf.getChannelData(c).slice());
-    const r = await call({ type: 'analyze', channels, sr: S.sr });
+    const r = await call({ type: 'analyze', channels, sr: S.sr, algo: S.algo });
     S.hop = r.hop; S.nFrames = r.nFrames; S.f0 = r.f0; S.rms = r.rms;
     S.midi = new Float32Array(S.nFrames);
     for (let i = 0; i < S.nFrames; i++) S.midi[i] = S.f0[i] > 0 ? 69 + 12 * Math.log2(S.f0[i] / 440) : NaN;
@@ -115,7 +116,7 @@ async function loadBlob(blob, name, restore) {
     if (restore && restore.notes && restore.nFrames === S.nFrames) {
       applySnap(restore.notes);
       if (restore.root != null) { S.root = restore.root; S.mode = restore.mode; syncScaleUI(); }
-    } else {
+    } else if (S.algo !== 'perc') {
       const k = detectKey(S.notes.map((n) => ({ pitch: n.center, dur: n.e - n.s })));
       if (k) { S.root = k.root; S.mode = k.mode; syncScaleUI(); }
     }
@@ -130,8 +131,8 @@ async function loadBlob(blob, name, restore) {
     busy(false);
     updateInsp(); updateButtons();
     if (!S.notes.length) toast('No encontré notas claras. Prueba con una voz sola, sin música de fondo.', true);
-    else toast(`${S.notes.length} notas · tonalidad: ${NAMES[S.root]} ${S.mode === 'major' ? 'mayor' : S.mode === 'minor' ? 'menor' : ''}`);
-    if (!restore) idbPut('audio', { blob, name }).catch(() => {});
+    else toast(S.algo === 'perc' ? `${S.notes.length} golpes detectados` : `${S.notes.length} notas · tonalidad: ${NAMES[S.root]} ${S.mode === 'major' ? 'mayor' : S.mode === 'minor' ? 'menor' : ''}`);
+    if (!restore && !reanalyze) idbPut('audio', { blob, name }).catch(() => {});
     saveSoon();
   } catch (err) {
     console.error(err);
@@ -142,22 +143,27 @@ async function loadBlob(blob, name, restore) {
 
 // ---------- notas ----------
 const curves = new Map();
+const DEF = { shift: 0, mod: 1, drift: 0, gain: 0, vRate: 1, vDelay: 0, vAdd: 0, vAddRate: 5.5, formant: 0, trans: 70 };
+const FIELDS = ['id', 's', 'e', 'center', 'level', ...Object.keys(DEF)];
 function mkNote(n) {
-  return { id: n.id, s: n.s, e: n.e, center: n.center, level: n.level ?? 0.5, shift: n.shift || 0, mod: n.mod ?? 1, drift: n.drift || 0, gain: n.gain || 0 };
+  const o = { id: n.id, s: n.s, e: n.e, center: n.center, level: n.level ?? 0.5 };
+  for (const k in DEF) o[k] = n[k] ?? DEF[k];
+  return o;
 }
 function noteCurve(n) {
   const key = n.s + ':' + n.e + ':' + n.center.toFixed(4);
   let c = curves.get(key);
   if (c) return c;
-  const len = n.e - n.s, dev = new Float32Array(len), slow = new Float32Array(len);
+  const len = n.e - n.s, dev = new Float32Array(len), slow = new Float32Array(len), fast = new Float32Array(len);
   for (let i = 0; i < len; i++) dev[i] = S.midi[n.s + i] - n.center;
   const R = Math.max(2, Math.round(0.07 * S.sr / S.hop));
   for (let i = 0; i < len; i++) {
     let a = 0, k = 0;
     for (let j = Math.max(0, i - R); j <= Math.min(len - 1, i + R); j++) if (!isNaN(dev[j])) { a += dev[j]; k++; }
     slow[i] = k ? a / k : 0;
+    fast[i] = isNaN(dev[i]) ? 0 : dev[i] - slow[i];
   }
-  c = { dev, slow };
+  c = { dev, slow, fast };
   if (curves.size > 4000) curves.clear();
   curves.set(key, c);
   return c;
@@ -169,16 +175,34 @@ function recenter(n) {
   if (isNaN(c)) c = median(Array.from(S.midi.subarray(n.s, n.e)));
   return isNaN(c) ? n.center : c;
 }
+// desviación editada (semitonos respecto al centro nuevo) en el índice k de la nota
+function noteDev(n, c, k) {
+  const d = c.dev[k];
+  if (isNaN(d)) return NaN;
+  const len = n.e - n.s, fd = S.hop / S.sr, t = k * fd, dur = len * fd;
+  let fast = c.fast[k];
+  if (n.vRate !== 1) {
+    const L = len - 1;
+    let kk = L > 0 ? (k * n.vRate) % (2 * L) : 0;
+    if (kk > L) kk = 2 * L - kk;
+    const i0 = Math.floor(kk), f = kk - i0;
+    fast = c.fast[i0] * (1 - f) + c.fast[Math.min(L, i0 + 1)] * f;
+  }
+  const ramp = n.vDelay > 0 ? Math.pow(Math.min(1, t / n.vDelay), 2) : 1;
+  // la corrección de deriva no toca la entrada ni la salida de la nota (suena natural)
+  const dm = clamp(Math.min(t / 0.06, (dur - t) / 0.045), 0, 1);
+  let add = 0;
+  if (n.vAdd) add = (n.vAdd / 100) * Math.sin(2 * Math.PI * n.vAddRate * t) * ramp * clamp((dur - t) / 0.08, 0, 1) * clamp(t / 0.12, 0, 1);
+  return fast * n.mod * ramp + c.slow[k] * (1 - n.drift * dm) + add;
+}
 // tono editado en el cuadro i (o NaN)
 function editedAt(n, i, c) {
-  const k = i - n.s, d = c.dev[k];
-  if (isNaN(d)) return NaN;
-  const slow = c.slow[k], fast = d - slow;
-  return n.center + n.shift + fast * n.mod + slow * (1 - n.drift);
+  const v = noteDev(n, c, i - n.s);
+  return isNaN(v) ? NaN : n.center + n.shift + v;
 }
 const target = (n) => n.center + n.shift;
 
-function snapshot() { return S.notes.map((n) => ({ id: n.id, s: n.s, e: n.e, center: n.center, level: n.level, shift: n.shift, mod: n.mod, drift: n.drift, gain: n.gain })); }
+function snapshot() { return S.notes.map((n) => { const o = {}; for (const k of FIELDS) o[k] = n[k]; return o; }); }
 function applySnap(sn) {
   S.notes = sn.map(mkNote);
   const ids = new Set(S.notes.map((n) => n.id));
@@ -241,43 +265,66 @@ function stepSel(d) {
 
 // ---------- curvas de render ----------
 function buildCurves() {
-  const N = S.nFrames, base = new Float32Array(N), detail = new Float32Array(N), gdb = new Float32Array(N);
+  const N = S.nFrames, notes = S.notes, perc = S.algo === 'perc';
+  const base = new Float32Array(N), detail = new Float32Array(N), gdb = new Float32Array(N), form = new Float32Array(N);
   const owner = new Int32Array(N).fill(-1);
-  const notes = S.notes;
   notes.forEach((n, idx) => {
-    const c = noteCurve(n), len = n.e - n.s, taper = 3;
+    const c = perc ? null : noteCurve(n), len = n.e - n.s, taper = 3;
     for (let i = n.s; i < n.e; i++) {
       owner[i] = idx; gdb[i] = n.gain;
+      if (perc) continue;
       const k = i - n.s, d = c.dev[k];
       if (!isNaN(d)) {
-        const slow = c.slow[k], fast = d - slow;
         const w = Math.min(1, (k + 1) / taper, (len - k) / taper);
-        detail[i] = (fast * (n.mod - 1) - slow * n.drift) * w;
+        detail[i] = (noteDev(n, c, k) - d) * w;
       }
     }
   });
-  // rellena huecos con la nota más cercana para evitar deslizamientos al inicio de cada nota
-  let last = -1;
-  const nextOwner = new Int32Array(N).fill(-1);
-  for (let i = N - 1, nx = -1; i >= 0; i--) { if (owner[i] >= 0) nx = i; nextOwner[i] = nx; }
-  for (let i = 0; i < N; i++) {
-    if (owner[i] >= 0) { base[i] = notes[owner[i]].shift; last = i; continue; }
-    const nx = nextOwner[i];
-    const dl = last >= 0 ? i - last : Infinity, dn = nx >= 0 ? nx - i : Infinity;
-    if (dl === Infinity && dn === Infinity) continue;
-    base[i] = dl <= dn ? notes[owner[last]].shift : notes[owner[nx]].shift;
-  }
+  // valores por nota extendidos a los huecos (nota más cercana)
+  const fillFrom = (get) => {
+    const out = new Float32Array(N);
+    let last = -1;
+    const nextOwner = new Int32Array(N).fill(-1);
+    for (let i = N - 1, nx = -1; i >= 0; i--) { if (owner[i] >= 0) nx = i; nextOwner[i] = nx; }
+    for (let i = 0; i < N; i++) {
+      if (owner[i] >= 0) { out[i] = get(notes[owner[i]]); last = i; continue; }
+      const nx = nextOwner[i];
+      const dl = last >= 0 ? i - last : Infinity, dn = nx >= 0 ? nx - i : Infinity;
+      if (dl === Infinity && dn === Infinity) continue;
+      out[i] = dl <= dn ? get(notes[owner[last]]) : get(notes[owner[nx]]);
+    }
+    // transiciones suaves entre notas vecinas (coseno), duración por nota
+    const fd = S.hop / S.sr, maxGap = Math.round(0.12 / fd);
+    for (let k = 0; k + 1 < notes.length; k++) {
+      const A = notes[k], B = notes[k + 1];
+      if (B.s - A.e > maxGap) continue;
+      const va = get(A), vb = get(B);
+      if (Math.abs(va - vb) < 1e-6) continue;
+      const mid = (A.e + B.s) / 2;
+      let half = Math.max(1, (B.trans / 1000) / fd / 2);
+      half = Math.min(half, (A.e - A.s) * 0.45 + (mid - A.e), (B.e - B.s) * 0.45 + (B.s - mid));
+      const i0 = Math.max(0, Math.floor(mid - half)), i1 = Math.min(N - 1, Math.ceil(mid + half));
+      for (let i = i0; i <= i1; i++) {
+        const w = 0.5 - 0.5 * Math.cos(Math.PI * clamp((i - (mid - half)) / (2 * half), 0, 1));
+        out[i] = va * (1 - w) + vb * w;
+      }
+    }
+    return out;
+  };
   const smooth = (src, R) => {
     const pre = new Float64Array(N + 1), o = new Float32Array(N);
     for (let i = 0; i < N; i++) pre[i + 1] = pre[i] + src[i];
     for (let i = 0; i < N; i++) { const a = Math.max(0, i - R), b = Math.min(N, i + R + 1); o[i] = (pre[b] - pre[a]) / (b - a); }
     return o;
   };
-  const R = Math.max(1, Math.round(0.012 * S.sr / S.hop));
-  const bs = smooth(base, R), gs = smooth(gdb, R + 2);
+  const R = Math.max(1, Math.round(0.006 * S.sr / S.hop));
+  const bs = smooth(fillFrom((n) => n.shift), R);
+  const fs = smooth(fillFrom((n) => n.formant + (perc ? n.shift : 0)), R);
+  for (let i = 0; i < N; i++) gdb[i] = owner[i] >= 0 ? gdb[i] : 0;
+  const gs = smooth(gdb, R + 3);
   const shift = new Float32Array(N), gain = new Float32Array(N);
-  for (let i = 0; i < N; i++) { shift[i] = bs[i] + detail[i]; gain[i] = Math.pow(10, gs[i] / 20); }
-  return { shift, gain };
+  for (let i = 0; i < N; i++) { shift[i] = perc ? 0 : bs[i] + detail[i]; gain[i] = Math.pow(10, gs[i] / 20); form[i] = fs[i]; }
+  return { shift, gain, formant: form };
 }
 
 let renderTimer = null, sentCurves = null;
@@ -286,7 +333,7 @@ function changedRange(c) {
   let a = -1, b = -1;
   const p = sentCurves, N = c.shift.length;
   for (let i = 0; i < N; i++) {
-    if (Math.abs(c.shift[i] - p.shift[i]) > 1e-5 || Math.abs(c.gain[i] - p.gain[i]) > 1e-5) { if (a < 0) a = i; b = i + 1; }
+    if (Math.abs(c.shift[i] - p.shift[i]) > 1e-5 || Math.abs(c.gain[i] - p.gain[i]) > 1e-5 || Math.abs(c.formant[i] - p.formant[i]) > 1e-5) { if (a < 0) a = i; b = i + 1; }
   }
   return a < 0 ? false : [a, b];
 }
@@ -297,11 +344,12 @@ function requestRender(now) {
       const cur = buildCurves();
       const rng = changedRange(cur);
       if (rng === false) return res();
-      sentCurves = { shift: cur.shift.slice(), gain: cur.gain.slice() };
+      sentCurves = { shift: cur.shift.slice(), gain: cur.gain.slice(), formant: cur.formant.slice() };
+      let hasF = false; for (let i = 0; i < cur.formant.length; i++) if (cur.formant[i] !== 0) { hasF = true; break; }
       const id = ++S.renderId;
       S.rendering = true; updateButtons();
       try {
-        const r = await call({ type: 'render', shift: cur.shift, gain: cur.gain, a: rng ? rng[0] : null, b: rng ? rng[1] : null }, [cur.shift.buffer, cur.gain.buffer]);
+        const r = await call({ type: 'render', shift: cur.shift, gain: cur.gain, formant: hasF ? cur.formant : null, a: rng ? rng[0] : null, b: rng ? rng[1] : null }, [cur.shift.buffer, cur.gain.buffer]);
         if (r.full || !S.out) {
           const b = ac().createBuffer(r.channels.length, r.channels[0].length, S.sr);
           r.channels.forEach((c, i) => b.copyToChannel ? b.copyToChannel(c, i) : b.getChannelData(i).set(c));
@@ -488,7 +536,7 @@ function draw() {
     for (let i = n.s; i <= n.e; i += step) {
       const ii = Math.min(i, n.e - 1), k = ii - n.s;
       const tap = Math.min(1, (k + 1) / 4, (len - k) / 4);
-      const h = Math.max(2.5, hmax * clamp(0.18 + 0.82 * S.amp[ii] * gainF, 0.15, 1) * Math.sqrt(Math.max(0.05, tap)) / 2);
+      const h = Math.max(2.5, hmax * clamp((S.algo === 'perc' ? 0.45 : 0.18) + 0.82 * S.amp[ii] * gainF, 0.15, 1) * Math.sqrt(Math.max(0.05, tap)) / 2);
       const x = X(fr2t(i));
       top.push([x, yc - h]); bot.push([x, yc + h]);
     }
@@ -513,11 +561,12 @@ function draw() {
     ctx.strokeStyle = sel ? 'rgba(10,30,45,.9)' : 'rgba(40,15,0,.75)'; ctx.lineWidth = 1.4; ctx.stroke();
     // etiqueta
     const wpx = X(te) - X(ts);
-    if (wpx > 44 && v.spp >= 13) {
+    if (wpx > 44 && v.spp >= 13 && (S.algo !== 'perc' || tagsNeeded(n))) {
       const cents = Math.round((tg - Math.round(tg)) * 100);
       ctx.font = '600 11px -apple-system, system-ui, sans-serif';
       ctx.fillStyle = sel ? '#e9f8ff' : '#ffe6cc';
-      ctx.fillText(noteName(tg) + (Math.abs(cents) >= 5 ? (cents > 0 ? ' +' : ' ') + cents : ''), X(ts) + 3, yc - Math.max(8, v.spp * 0.55));
+      const tags = (Math.abs(n.formant) > 0.05 ? ' F' + (n.formant > 0 ? '+' : '') + n.formant.toFixed(1) : '') + (n.vAdd ? ' ~' : '') + (Math.abs(n.gain) > 0.05 ? ' ' + (n.gain > 0 ? '+' : '') + n.gain.toFixed(0) + 'dB' : '');
+      ctx.fillText((S.algo === 'perc' ? '' : noteName(tg) + (Math.abs(cents) >= 5 ? (cents > 0 ? ' +' : ' ') + cents : '')) + tags, X(ts) + 3, yc - Math.max(8, v.spp * 0.55));
     }
   }
   // recuadro de selección
@@ -556,6 +605,7 @@ function draw() {
   }
   ctx.fillStyle = '#111823'; ctx.fillRect(0, 0, KW, RH);
 }
+function tagsNeeded(n) { return Math.abs(n.formant) > 0.05 || Math.abs(n.gain) > 0.05 || Math.abs(n.shift) > 0.05; }
 function roundRect(x, y, w, h, r) {
   r = Math.min(r, w / 2, h / 2);
   ctx.beginPath();
@@ -619,6 +669,13 @@ let loopStarted = false;
 function startLoop() { if (!loopStarted) { loopStarted = true; requestAnimationFrame(loop); } }
 
 // ---------- interacción en el lienzo ----------
+const PTOOLS = {
+  mod: { key: 'mod', per: 120, min: 0, max: 2, label: 'Vibrato', fmt: (v) => Math.round(v * 100) + '%' },
+  drift: { key: 'drift', per: 120, min: 0, max: 1, label: 'Corregir deriva', fmt: (v) => Math.round(v * 100) + '%' },
+  formant: { key: 'formant', per: 18, min: -12, max: 12, label: 'Formante', fmt: (v) => (v > 0 ? '+' : '') + v.toFixed(1) + ' st' },
+  gain: { key: 'gain', per: 6, min: -24, max: 12, label: 'Volumen', fmt: (v) => (v > 0 ? '+' : '') + v.toFixed(1) + ' dB' }
+};
+function toastLive(msg) { const el = $('toast'); el.textContent = msg; el.hidden = false; el.classList.remove('err'); clearTimeout(toastT); toastT = setTimeout(() => (el.hidden = true), 900); }
 const ptrs = new Map();
 let gest = null, drag = null, lastTap = { id: 0, t: 0 };
 const activeDrag = () => !!(drag && drag.type !== 'seek') || !!gest;
@@ -657,6 +714,16 @@ cv.addEventListener('pointerdown', (e) => {
   if (x < KW) { drag = { type: 'panY', y0: y, top0: S.view.top }; return; }
   const hit = hitNote(x, y);
   if (S.tool === 'split' && hit) { splitNote(hit, T(x)); return; }
+  if (PTOOLS[S.tool] && hit) {
+    if (e.shiftKey || e.metaKey || e.ctrlKey) { S.sel.has(hit.id) ? S.sel.delete(hit.id) : S.sel.add(hit.id); }
+    else if (!S.sel.has(hit.id)) S.sel = new Set([hit.id]);
+    updateInsp();
+    if (!S.sel.has(hit.id)) { S.dirty = true; return; }
+    const P = PTOOLS[S.tool];
+    drag = { type: 'param', P, y0: y, start: new Map(selNotes().map((n) => [n.id, n[P.key]])), moved: false };
+    S.dirty = true;
+    return;
+  }
   if (S.tool === 'pitch' && hit) {
     const now = performance.now();
     if (lastTap.id === hit.id && now - lastTap.t < 330) { lastTap = { id: 0, t: 0 }; S.sel = new Set([...S.sel, hit.id]); centerSel(selNotes()); return; }
@@ -708,6 +775,13 @@ cv.addEventListener('pointermove', (e) => {
     const d = -dy / S.view.spp * k;
     for (const n of S.notes) if (drag.start.has(n.id)) n.shift = drag.start.get(n.id) + d;
     updateInsp(true);
+  } else if (drag.type === 'param') {
+    const dy = y - drag.y0;
+    if (!drag.moved && Math.abs(dy) < 4) return;
+    if (!drag.moved) { drag.moved = true; S.undo.push(snapshot()); S.redo = []; }
+    const P = drag.P;
+    for (const n of S.notes) if (drag.start.has(n.id)) n[P.key] = clamp(drag.start.get(n.id) - dy / P.per, P.min, P.max);
+    updateInsp(); toastLive(P.label + ': ' + P.fmt(selNotes()[0][P.key]));
   } else if (drag.type === 'box') {
     S.box.x1 = x; S.box.y1 = y;
     const b = S.box, ta = T(Math.min(b.x0, b.x1)), tb = T(Math.max(b.x0, b.x1)), ma = M(Math.max(b.y0, b.y1)), mb = M(Math.min(b.y0, b.y1));
@@ -723,7 +797,8 @@ function endPointer(e) {
   if (gest) { if (ptrs.size < 2) { gest = null; drag = null; } return; }
   if (!drag) return;
   const d = drag; drag = null;
-  if (d.type === 'pitch' && d.moved) {
+  if (d.type === 'param' && d.moved) { commit(); }
+  else if (d.type === 'pitch' && d.moved) {
     if (S.snap && !e.altKey && !d.fine) {
       const tg = target(d.hit), adj = Math.round(tg) - tg;
       for (const n of S.notes) if (d.start.has(n.id)) n.shift += adj;
@@ -781,32 +856,55 @@ function updateInsp(live) {
   $('iName').textContent = ns.length > 1 ? `${ns.length} notas` : noteName(tg);
   $('iInfo').textContent = ns.length > 1 ? '' : `${cents >= 0 ? '+' : ''}${cents}¢ · ${fr2t(n.s).toFixed(2)} s · ${((n.e - n.s) * S.hop / S.sr * 1000).toFixed(0)} ms` + (Math.abs(n.shift) > 0.004 ? ` · movida ${n.shift > 0 ? '+' : ''}${n.shift.toFixed(2)} st` : '');
   if (live) return;
-  $('iMod').value = Math.round(n.mod * 100); $('oMod').textContent = Math.round(n.mod * 100) + '%';
-  $('iDrift').value = Math.round(n.drift * 100); $('oDrift').textContent = Math.round(n.drift * 100) + '%';
-  $('iGain').value = n.gain; $('oGain').textContent = (n.gain > 0 ? '+' : '') + n.gain.toFixed(1) + ' dB';
+  for (const d of SLIDERS) {
+    const el = $('s_' + d.key);
+    el.value = d.toUI(n[d.key]); $('o_' + d.key).textContent = d.fmt(n[d.key]);
+    el.closest('.sl').hidden = S.algo === 'perc' && d.mel;
+  }
   $('iMerge').disabled = ns.length < 2;
   S.dirty = true;
 }
+const SLIDERS = [
+  { key: 'mod', label: 'Vibrato', min: 0, max: 200, step: 1, mel: 1, toUI: (v) => Math.round(v * 100), fromUI: (v) => v / 100, fmt: (v) => Math.round(v * 100) + '%' },
+  { key: 'vRate', label: 'Velocidad vib.', min: 50, max: 200, step: 1, mel: 1, toUI: (v) => Math.round(v * 100), fromUI: (v) => v / 100, fmt: (v) => Math.round(v * 100) + '%' },
+  { key: 'vDelay', label: 'Retardo vib.', min: 0, max: 800, step: 10, mel: 1, toUI: (v) => Math.round(v * 1000), fromUI: (v) => v / 1000, fmt: (v) => Math.round(v * 1000) + ' ms' },
+  { key: 'vAdd', label: 'Agregar vib.', min: 0, max: 100, step: 1, mel: 1, toUI: (v) => v, fromUI: (v) => v, fmt: (v) => Math.round(v) + '¢' },
+  { key: 'drift', label: 'Deriva', min: 0, max: 100, step: 1, mel: 1, toUI: (v) => Math.round(v * 100), fromUI: (v) => v / 100, fmt: (v) => Math.round(v * 100) + '%' },
+  { key: 'trans', label: 'Transición', min: 10, max: 300, step: 5, mel: 1, toUI: (v) => v, fromUI: (v) => v, fmt: (v) => Math.round(v) + ' ms' },
+  { key: 'formant', label: 'Formante', min: -12, max: 12, step: 0.1, toUI: (v) => v, fromUI: (v) => v, fmt: (v) => (v > 0 ? '+' : '') + (+v).toFixed(1) + ' st' },
+  { key: 'gain', label: 'Volumen', min: -24, max: 12, step: 0.5, toUI: (v) => v, fromUI: (v) => v, fmt: (v) => (v > 0 ? '+' : '') + (+v).toFixed(1) + ' dB' }
+];
+$('isl').innerHTML = SLIDERS.map((d) => `<label class="sl"><span>${d.label}</span><input type="range" id="s_${d.key}" min="${d.min}" max="${d.max}" step="${d.step}"><output id="o_${d.key}"></output></label>`).join('');
 let slidUndo = false;
-for (const [id, out, key, conv, fmt] of [
-  ['iMod', 'oMod', 'mod', (v) => v / 100, (v) => Math.round(v) + '%'],
-  ['iDrift', 'oDrift', 'drift', (v) => v / 100, (v) => Math.round(v) + '%'],
-  ['iGain', 'oGain', 'gain', (v) => v, (v) => (v > 0 ? '+' : '') + (+v).toFixed(1) + ' dB']
-]) {
-  const el = $(id);
+for (const d of SLIDERS) {
+  const el = $('s_' + d.key);
   el.addEventListener('input', () => {
     if (!slidUndo) { pushUndo(); slidUndo = true; }
-    for (const n of selNotes()) n[key] = conv(+el.value);
-    $(out).textContent = fmt(+el.value);
+    for (const n of selNotes()) n[d.key] = d.fromUI(+el.value);
+    $('o_' + d.key).textContent = d.fmt(d.fromUI(+el.value));
     S.dirty = true;
   });
   el.addEventListener('change', () => { slidUndo = false; commit(); });
+  el.addEventListener('dblclick', () => { pushUndo(); for (const n of selNotes()) n[d.key] = DEF[d.key]; commit(); });
 }
 document.querySelectorAll('[data-step]').forEach((b) => b.addEventListener('click', () => stepSel(+b.dataset.step)));
 $('iCenter').onclick = () => centerSel(selNotes());
 $('iMerge').onclick = mergeSel;
-$('iReset').onclick = () => { pushUndo(); for (const n of selNotes()) Object.assign(n, { shift: 0, mod: 1, drift: 0, gain: 0 }); commit(); };
+$('iReset').onclick = () => { pushUndo(); for (const n of selNotes()) Object.assign(n, DEF); commit(); };
 $('iClose').onclick = () => { S.sel.clear(); updateInsp(); };
+
+// ---------- modo de detección ----------
+function setAlgo(a, quiet) {
+  S.algo = a;
+  $('sAlgo').value = a; $('eAlgo').value = a;
+  document.body.classList.toggle('perc', a === 'perc');
+  if (a === 'perc' && ['mod', 'drift'].includes(S.tool)) setTool('pitch');
+}
+$('eAlgo').onchange = () => setAlgo($('eAlgo').value);
+$('sAlgo').onchange = () => {
+  setAlgo($('sAlgo').value);
+  if (S.ready && S.blob) { toast(S.algo === 'perc' ? 'Modo Percusivo: se vuelve a analizar' : 'Modo Melódico: se vuelve a analizar'); loadBlob(S.blob, S.name, null, true); }
+};
 
 // ---------- barra ----------
 function syncScaleUI() { $('sRoot').value = S.root; $('sMode').value = S.mode; S.dirty = true; }
@@ -815,12 +913,14 @@ $('sRoot').onchange = () => { S.root = +$('sRoot').value; S.dirty = true; saveSo
 $('sMode').onchange = () => { S.mode = $('sMode').value; S.dirty = true; saveSoon(); };
 function updateButtons() {
   $('bUndo').disabled = !S.undo.length; $('bRedo').disabled = !S.redo.length;
-  for (const id of ['bPlay', 'bHome', 'bLoop', 'bAuto', 'bAB', 'bExport']) $(id).disabled = !S.ready;
+  for (const id of ['bPlay', 'bHome', 'bLoop', 'bAB', 'bExport']) $(id).disabled = !S.ready;
+  $('bAuto').disabled = !S.ready || S.algo === 'perc';
 }
 function setTool(t) {
   S.tool = t;
   document.querySelectorAll('[data-tool]').forEach((b) => b.classList.toggle('on', b.dataset.tool === t));
   cv.style.cursor = t === 'split' ? 'crosshair' : 'default';
+  if (S.ready && PTOOLS[t]) toast('Arrastra sobre una nota hacia arriba o abajo para cambiar ' + PTOOLS[t].label.toLowerCase());
 }
 document.querySelectorAll('[data-tool]').forEach((b) => b.addEventListener('click', () => setTool(b.dataset.tool)));
 $('bSnap').onclick = () => { S.snap = !S.snap; $('bSnap').classList.toggle('on', S.snap); toast(S.snap ? 'Imán activado: las notas caen en el semitono' : 'Imán desactivado: movimiento libre'); };
@@ -836,7 +936,7 @@ $('file').onchange = () => { const f = $('file').files[0]; if (f) loadBlob(f, f.
 
 // autoafinar
 const dAuto = $('dAuto');
-for (const [i, o] of [['aPitch', 'oaPitch'], ['aDrift', 'oaDrift'], ['aMod', 'oaMod']]) $(i).oninput = () => ($(o).textContent = $(i).value + '%');
+for (const [i, o, u] of [['aPitch', 'oaPitch', '%'], ['aDrift', 'oaDrift', '%'], ['aMod', 'oaMod', '%'], ['aTrans', 'oaTrans', ' ms']]) $(i).oninput = () => ($(o).textContent = $(i).value + u);
 $('bAuto').onclick = () => {
   const n = S.sel.size;
   $('autoScope').textContent = n ? `Se aplica a las ${n} notas seleccionadas.` : 'Se aplica a todas las notas.';
@@ -846,12 +946,12 @@ $('bAuto').onclick = () => {
 dAuto.addEventListener('close', () => {
   if (dAuto.returnValue !== 'ok') return;
   const list = S.sel.size ? selNotes() : S.notes;
-  const pa = $('aPitch').value / 100, da = $('aDrift').value / 100, ma = $('aMod').value / 100;
+  const pa = $('aPitch').value / 100, da = $('aDrift').value / 100, ma = $('aMod').value / 100, tr = +$('aTrans').value;
   pushUndo();
   for (const n of list) {
     const cur = target(n), tg = nearestScale(cur);
     n.shift = (cur + (tg - cur) * pa) - n.center;
-    n.drift = da; n.mod = ma;
+    n.drift = da; n.mod = ma; n.trans = tr;
   }
   commit();
   toast(`Afinadas ${list.length} notas`);
@@ -888,6 +988,10 @@ window.addEventListener('keydown', (e) => {
   else if (e.key === '1') setTool('pitch');
   else if (e.key === '2') setTool('split');
   else if (e.key === '3') setTool('select');
+  else if (e.key === '4' && S.algo !== 'perc') setTool('mod');
+  else if (e.key === '5' && S.algo !== 'perc') setTool('drift');
+  else if (e.key === '6') setTool('formant');
+  else if (e.key === '7') setTool('gain');
   else if (e.key.toLowerCase() === 'o' && !mod) pickFile();
   else if (e.key === '+' || e.key === '=') zoomX(1.4);
   else if (e.key === '-') zoomX(1 / 1.4);
@@ -982,7 +1086,7 @@ $('eDemo').onclick = () => loadBlob(demoBlob(), 'demo-voz.wav');
 let saveT;
 function saveSoon() {
   clearTimeout(saveT);
-  saveT = setTimeout(() => { if (S.ready) idbPut('notes', { name: S.name, nFrames: S.nFrames, notes: snapshot(), root: S.root, mode: S.mode }).catch(() => {}); }, 700);
+  saveT = setTimeout(() => { if (S.ready) idbPut('notes', { name: S.name, nFrames: S.nFrames, notes: snapshot(), root: S.root, mode: S.mode, algo: S.algo }).catch(() => {}); }, 700);
 }
 async function checkResume() {
   try {

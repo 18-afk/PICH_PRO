@@ -1,6 +1,6 @@
 // PICH PRO · service worker (sube CACHE en cada cambio)
-const CACHE = 'pichpro-v1';
-const FILES = ['./', 'index.html', 'css/app.css?v=1', 'js/app.js?v=1', 'js/io.js?v=1', 'js/worker.js?v=1', 'js/dsp.js?v=1',
+const CACHE = 'pichpro-v2';
+const FILES = ['./', 'index.html', 'css/app.css?v=2', 'js/app.js?v=2', 'js/io.js?v=2', 'js/worker.js?v=2', 'js/dsp.js?v=2',
   'manifest.webmanifest', 'icons/icon.svg', 'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png'];
 self.addEventListener('install', (e) => { e.waitUntil(caches.open(CACHE).then((c) => c.addAll(FILES)).then(() => self.skipWaiting())); });
 self.addEventListener('activate', (e) => {

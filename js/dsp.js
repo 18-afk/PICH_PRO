@@ -407,7 +407,7 @@ const DSP = (() => {
   // ---------- PSOLA ----------
   // shift: semitonos por cuadro (Float32Array nFrames), gain: lineal por cuadro.
   // Renderiza solo [sa, sb) muestras (por defecto todo).
-  function psola(channels, sr, an, pm, shift, gain, sa, sb) {
+  function psola(channels, sr, an, pm, shift, gain, sa, sb, formant) {
     const { hop, nFrames } = an;
     const { marks, voiced } = pm;
     const M = marks.length;
@@ -437,18 +437,34 @@ const DSP = (() => {
       let ratio = 1;
       if (voiced[k]) ratio = Math.pow(2, at(shift, t) / 12);
       // sin cambio de tono: vuelve a alinearse con las marcas (salida idéntica al original)
-      if (Math.abs(ratio - 1) < 1e-4 && t !== m) { t = m; if (t >= sb) break; }
+      if (Math.abs(ratio - 1) < 1e-4 && t !== m && !(formant && Math.abs(at(formant, t)) > 1e-4)) { t = m; if (t >= sb) break; }
       const g = gain ? at(gain, t) : 1;
       const stretch = ratio < 1 ? 1 / ratio : 1;
       const Lw = Math.max(1, Math.round(L * stretch)), Rw = Math.max(1, Math.round(R * stretch));
       const tc = Math.round(t);
-      const j0 = Math.max(-Lw, sa - tc, -m), j1 = Math.min(Rw, sb - tc, n - m);
-      for (let j = j0; j < j1; j++) {
-        const o = tc + j - sa, s = m + j;
-        const w = j < 0 ? 0.5 + 0.5 * Math.cos(Math.PI * j / Lw) : 0.5 + 0.5 * Math.cos(Math.PI * j / Rw);
-        const wg = w * g;
-        for (let c = 0; c < channels.length; c++) out[c][o] += channels[c][s] * wg;
-        wsum[o] += w;
+      const fr = formant ? Math.pow(2, at(formant, t) / 12) : 1;
+      if (Math.abs(fr - 1) < 1e-4) {
+        const j0 = Math.max(-Lw, sa - tc, -m), j1 = Math.min(Rw, sb - tc, n - m);
+        for (let j = j0; j < j1; j++) {
+          const o = tc + j - sa, s = m + j;
+          const w = j < 0 ? 0.5 + 0.5 * Math.cos(Math.PI * j / Lw) : 0.5 + 0.5 * Math.cos(Math.PI * j / Rw);
+          const wg = w * g;
+          for (let c = 0; c < channels.length; c++) out[c][o] += channels[c][s] * wg;
+          wsum[o] += w;
+        }
+      } else {
+        // formantes: el grano se lee más rápido/lento (cambia el timbre, no la nota)
+        const j0 = Math.max(-Lw, sa - tc), j1 = Math.min(Rw, sb - tc);
+        for (let j = j0; j < j1; j++) {
+          const sp = m + j * fr;
+          if (sp < 0 || sp >= n - 1) continue;
+          const i0 = sp | 0, f = sp - i0;
+          const o = tc + j - sa;
+          const w = j < 0 ? 0.5 + 0.5 * Math.cos(Math.PI * j / Lw) : 0.5 + 0.5 * Math.cos(Math.PI * j / Rw);
+          const wg = w * g;
+          for (let c = 0; c < channels.length; c++) { const ch = channels[c]; out[c][o] += (ch[i0] + (ch[i0 + 1] - ch[i0]) * f) * wg; }
+          wsum[o] += w;
+        }
       }
       t += Math.max(1, R / ratio);
     }
@@ -459,7 +475,44 @@ const DSP = (() => {
     return out;
   }
 
-  return { fft, toMono, decimate, median, hzToMidi, midiToHz, detectPitch, segmentNotes, pitchMarks, psola };
+  // ---------- modo percusivo: notas por ataques de energía ----------
+  function segmentPercussive(channels, sr, an) {
+    const { rms, nFrames, hop } = an;
+    const mono = toMono(channels);
+    const fps = sr / hop;
+    const db = new Float32Array(nFrames);
+    let peak = 1e-9;
+    for (let i = 0; i < nFrames; i++) { db[i] = 20 * Math.log10(rms[i] + 1e-9); if (rms[i] > peak) peak = rms[i]; }
+    const pdb = 20 * Math.log10(peak), gate = pdb - 40;
+    const minGap = Math.round(0.06 * fps);
+    const on = [];
+    for (let i = 0; i < nFrames - 1; i++) {
+      const p1 = i > 0 ? db[i - 1] : -200, p2 = i > 1 ? db[i - 2] : -200;
+      const nov = db[i] - Math.min(p2, p1);
+      if (nov > 6 && db[i] > gate && db[i] >= p1) {
+        if (on.length && i - on[on.length - 1] < minGap) continue;
+        on.push(i);
+      }
+    }
+    const notes = [];
+    for (let k = 0; k < on.length; k++) {
+      const s = on[k], lim = k + 1 < on.length ? on[k + 1] : nFrames;
+      let pk = -200, e = s;
+      for (let i = s; i < lim; i++) { if (db[i] > pk) pk = db[i]; if (db[i] > pk - 35 && db[i] > gate - 10) e = i + 1; }
+      if (e - s < 3) e = Math.min(lim, s + 3);
+      // "altura" aproximada por cruces por cero en los primeros 60 ms
+      const a = s * hop, b = Math.min(mono.length, a + Math.round(0.06 * sr));
+      let z = 0;
+      for (let i = a + 1; i < b; i++) if ((mono[i] >= 0) !== (mono[i - 1] >= 0)) z++;
+      const f = Math.max(30, z * sr / 2 / Math.max(1, b - a));
+      const m0 = Math.max(28, Math.min(100, 69 + 12 * Math.log2(f / 440)));
+      const m = 45 + (m0 - 28) / 72 * 36; // rango compacto para verlo cómodo
+      notes.push({ id: k + 1, s, e, center: Math.round(m), level: Math.pow(10, (pk - pdb) / 20) });
+    }
+    return notes;
+  }
+
+  return { segmentPercussive, fft, toMono, decimate, median, hzToMidi, midiToHz, detectPitch, segmentNotes, pitchMarks, psola };
 })();
 
 if (typeof module !== 'undefined') module.exports = DSP;

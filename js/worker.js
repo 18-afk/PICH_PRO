@@ -1,6 +1,6 @@
 /* PICH PRO · worker de audio: análisis y render en segundo plano */
 'use strict';
-importScripts('dsp.js?v=1');
+importScripts('dsp.js?v=2');
 
 let S = null; // { channels, sr, an, pm, last }
 
@@ -12,7 +12,9 @@ self.onmessage = (ev) => {
       const an = DSP.detectPitch(channels, sr, {
         onProgress: (p) => self.postMessage({ type: 'progress', p: p * 0.85 })
       });
-      const notes = DSP.segmentNotes(an, sr);
+      let notes;
+      if (msg.algo === 'perc') { an.f0.fill(0); notes = DSP.segmentPercussive(channels, sr, an); }
+      else notes = DSP.segmentNotes(an, sr);
       self.postMessage({ type: 'progress', p: 0.9 });
       const pm = DSP.pitchMarks(DSP.toMono(channels), sr, an);
       S = { channels, sr, an, pm, last: null };
@@ -25,7 +27,7 @@ self.onmessage = (ev) => {
       const n = S.channels[0].length;
       if (!S.last || msg.a == null) {
         // render completo
-        const out = DSP.psola(S.channels, S.sr, S.an, S.pm, msg.shift, msg.gain);
+        const out = DSP.psola(S.channels, S.sr, S.an, S.pm, msg.shift, msg.gain, null, null, msg.formant);
         S.last = out;
         const copy = out.map((c) => c.slice());
         self.postMessage({ type: 'rendered', id: msg.id, sa: 0, full: true, channels: copy }, copy.map((c) => c.buffer));
@@ -34,7 +36,7 @@ self.onmessage = (ev) => {
       // render parcial con fundido hacia lo anterior
       const margin = Math.round(S.sr * 0.12), xf = Math.round(S.sr * 0.05);
       const sa = Math.max(0, msg.a * S.an.hop - margin), sb = Math.min(n, msg.b * S.an.hop + margin);
-      const seg = DSP.psola(S.channels, S.sr, S.an, S.pm, msg.shift, msg.gain, sa, sb);
+      const seg = DSP.psola(S.channels, S.sr, S.an, S.pm, msg.shift, msg.gain, sa, sb, msg.formant);
       const len = sb - sa;
       for (let c = 0; c < seg.length; c++) {
         const old = S.last[c], s = seg[c];
